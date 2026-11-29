@@ -70,7 +70,13 @@ impl MasterServer {
             self.global_config.geosite_file.clone(),
         ));
 
-        let routes_config = RoutesConfig::load_from_file(&self.global_config.routes_file);
+        let routes_config =
+            RoutesConfig::load_from_file(&self.global_config.routes_file).map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!("{}: {err}", self.global_config.routes_file.display()),
+                )
+            })?;
         let router = Arc::new(Router::new(routes_config, dialer, geo_engine.clone()));
 
         let rate_limiter = Arc::new(RateLimiter::new());

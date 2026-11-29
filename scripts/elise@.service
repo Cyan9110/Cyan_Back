@@ -1,6 +1,6 @@
 [Unit]
 Description=Elise Service - %i
-Documentation=https://github.com/Grandova/Elise-Backend
+Documentation=https://github.com/Cyan9110/Elise-Backend-new
 After=network.target nss-lookup.target
 
 [Service]

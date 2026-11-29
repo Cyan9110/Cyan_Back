@@ -356,9 +356,13 @@ impl NodeRunner {
                                 match client.get(url).send().await {
                                     Ok(resp) if resp.status().is_success() => {
                                         if let Ok(text) = resp.text().await {
-                                            let cfg = RoutesConfig::parse_content(&text);
-                                            runner.reload_routes(cfg);
-                                            info!("Reloaded remote routes from {}", url);
+                                            match RoutesConfig::parse_content(&text) {
+                                                Ok(cfg) => {
+                                                    runner.reload_routes(cfg);
+                                                    info!("Reloaded remote routes for node {}", runner.node_id);
+                                                }
+                                                Err(err) => warn!(node_id = runner.node_id, %err, "Invalid remote routes; retaining current routes"),
+                                            }
                                         }
                                     }
                                     _ => {
@@ -366,10 +370,7 @@ impl NodeRunner {
                                             "Failed to fetch routes_url from {}, falling back to local routes file",
                                             url
                                         );
-                                        let cfg = RoutesConfig::load_from_file(
-                                            &runner.global_config.routes_file,
-                                        );
-                                        runner.reload_routes(cfg);
+                                        runner.reload_local_routes();
                                     }
                                 }
                             }
@@ -418,9 +419,9 @@ impl NodeRunner {
                                     if let Ok(mtime) = meta.modified() {
                                         if let Some(prev) = last_routes_mtime {
                                             if mtime > prev {
-                                                let cfg = RoutesConfig::load_from_file(&runner.global_config.routes_file);
-                                                runner.reload_routes(cfg);
-                                                info!("Hot-reloaded local routes from {:?}", runner.global_config.routes_file);
+                                                if runner.reload_local_routes() {
+                                                    info!("Hot-reloaded local routes from {:?}", runner.global_config.routes_file);
+                                                }
                                             }
                                         }
                                         last_routes_mtime = Some(mtime);
@@ -581,9 +582,20 @@ impl NodeRunner {
 
     fn apply_node_routes(&self, node_info: &NodeInfo) {
         *self.node_info.lock() = Some(node_info.clone());
-        self.reload_routes(RoutesConfig::load_from_file(
-            &self.global_config.routes_file,
-        ));
+        self.reload_local_routes();
+    }
+
+    fn reload_local_routes(&self) -> bool {
+        match RoutesConfig::load_from_file(&self.global_config.routes_file) {
+            Ok(cfg) => {
+                self.reload_routes(cfg);
+                true
+            }
+            Err(err) => {
+                warn!(node_id = self.node_id, %err, "Invalid local routes; retaining current routes");
+                false
+            }
+        }
     }
 
     fn reload_routes(&self, mut cfg: RoutesConfig) {

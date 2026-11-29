@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs;
 use std::path::Path;
+use std::{fs, io};
 
 fn default_outbound_tag() -> String {
     "direct".to_string()
@@ -73,6 +73,37 @@ impl OutboundConfig {
 
     pub fn target_host(&self) -> Option<&str> {
         self.server.as_deref().or(self.address.as_deref())
+    }
+
+    pub(crate) fn native_endpoint(&self) -> io::Result<(&str, u16, &str)> {
+        let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
+        let host = self
+            .target_host()
+            .filter(|host| !host.is_empty() && !host.chars().any(char::is_whitespace))
+            .ok_or_else(|| invalid("missing or invalid outbound server"))?;
+        let port = self
+            .port
+            .filter(|port| *port != 0)
+            .ok_or_else(|| invalid("missing or invalid outbound port"))?;
+        let password = self
+            .password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+            .ok_or_else(|| invalid("missing outbound password"))?;
+        match self.normalized_type().as_str() {
+            "trojan" => {
+                if self.tls == Some(false) {
+                    return Err(invalid("Trojan outbound requires TLS"));
+                }
+                rustls::pki_types::ServerName::try_from(self.sni.as_deref().unwrap_or(host))
+                    .map_err(|_| invalid("invalid Trojan TLS server name"))?;
+            }
+            "ss" if self.cipher.as_deref() != Some("aes-128-gcm") => {
+                return Err(invalid("Shadowsocks outbound requires cipher aes-128-gcm"));
+            }
+            _ => {}
+        }
+        Ok((host, port, password))
     }
 }
 
@@ -146,27 +177,33 @@ impl Default for RoutesConfig {
 }
 
 impl RoutesConfig {
-    pub fn load_from_file<P: AsRef<Path>>(path: P) -> Self {
-        if let Ok(content) = fs::read_to_string(path) {
-            return Self::parse_content(&content);
+    pub fn load_from_file<P: AsRef<Path>>(path: P) -> io::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(content) => Self::parse_content(&content),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err),
         }
-        Self::default()
     }
 
-    pub fn parse_content(content: &str) -> Self {
-        if let Ok(toml_file) = toml::from_str::<TomlRoutesFile>(content) {
+    pub fn parse_content(content: &str) -> io::Result<Self> {
+        // Do not include the original TOML or serde error in logs: it may contain credentials.
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid routes TOML");
+        let value: toml::Table = toml::from_str(content).map_err(|_| invalid())?;
+        if value.contains_key("routes") || value.contains_key("enable") {
+            let mut toml_file: TomlRoutesFile = toml::Value::Table(value.clone())
+                .try_into()
+                .map_err(|_| invalid())?;
             if !toml_file.enable {
-                return Self::default();
+                return Ok(Self::default());
             }
             if !toml_file.routes.is_empty() {
                 let mut outbounds = Vec::new();
-                for (r_idx, r) in toml_file.routes.iter().enumerate() {
-                    for (o_idx, out) in r.outs.iter().enumerate() {
-                        let mut o = out.clone();
+                for (r_idx, r) in toml_file.routes.iter_mut().enumerate() {
+                    for (o_idx, o) in r.outs.iter_mut().enumerate() {
                         if o.tag.is_empty() {
                             o.tag = format!("route_{}_out_{}", r_idx, o_idx);
                         }
-                        outbounds.push(o);
+                        outbounds.push(o.clone());
                     }
                 }
                 return Self {
@@ -174,15 +211,30 @@ impl RoutesConfig {
                     outbounds,
                     rules: Vec::new(),
                     toml_routes: toml_file.routes,
-                };
+                }
+                .validate_native_outbounds();
             }
         }
 
-        if let Ok(cfg) = toml::from_str::<RoutesConfig>(content) {
-            return cfg;
-        }
+        let config: Self = toml::Value::Table(value)
+            .try_into()
+            .map_err(|_| invalid())?;
+        config.validate_native_outbounds()
+    }
 
-        Self::default()
+    fn validate_native_outbounds(self) -> io::Result<Self> {
+        for (rule, route) in self.toml_routes.iter().enumerate() {
+            for (index, outbound) in route.outs.iter().enumerate() {
+                validate_native(
+                    outbound,
+                    format_args!("routes[{}].Outs[{}]", rule + 1, index + 1),
+                )?;
+            }
+        }
+        for (index, outbound) in self.outbounds.iter().enumerate() {
+            validate_native(outbound, format_args!("outbounds[{}]", index + 1))?;
+        }
+        Ok(self)
     }
 
     pub fn import_panel_routes(
@@ -269,5 +321,98 @@ impl RoutesConfig {
                 self.outbounds.push(ob);
             }
         }
+    }
+}
+
+fn validate_native(outbound: &OutboundConfig, location: std::fmt::Arguments<'_>) -> io::Result<()> {
+    if matches!(outbound.normalized_type().as_str(), "trojan" | "ss") {
+        outbound.native_endpoint().map_err(|err| {
+            io::Error::new(io::ErrorKind::InvalidData, format!("{location}: {err}"))
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dns::DNSResolver;
+    use crate::geo::GeoEngine;
+    use crate::proxy::router::{MatchContext, OutboundDialer, Router};
+    use std::sync::Arc;
+
+    #[test]
+    fn native_proxy_routes_pick_the_outbound_for_each_node() {
+        let config = RoutesConfig::parse_content(
+            r#"
+            [[routes]]
+            rules = ["node_id:101"]
+            [[routes.Outs]]
+            tag = "trojan-a"
+            type = "trojan"
+            server = "upstream.example.test"
+            port = 443
+            sni = "tls.example.test"
+            password = "test"
+
+            [[routes]]
+            rules = ["node_id:102"]
+            [[routes.Outs]]
+            tag = "ss-b"
+            type = "shadowsocks"
+            server = "upstream.example.test"
+            port = 10001
+            cipher = "aes-128-gcm"
+            password = "test"
+        "#,
+        )
+        .unwrap();
+        let router = Router::new(
+            config,
+            Arc::new(OutboundDialer::new(
+                Arc::new(DNSResolver::default()),
+                None,
+                None,
+                false,
+            )),
+            Arc::new(GeoEngine::default()),
+        );
+        for network in ["tcp", "udp"] {
+            for (node_id, tag, kind) in [
+                (101, "trojan-a", "trojan"),
+                (102, "ss-b", "ss"),
+                (103, "direct", "direct"),
+            ] {
+                let outbound = router.match_outbound(&MatchContext {
+                    node_id,
+                    network,
+                    target_host: "example.test",
+                    target_ip: None,
+                    target_port: 443,
+                    inbound_local_ip: None,
+                });
+                assert_eq!(outbound.tag, tag);
+                assert_eq!(outbound.normalized_type(), kind);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_native_proxy_routes_cannot_be_loaded_as_direct() {
+        let routes = r#"
+            [[routes]]
+            rules = ["node_id:101"]
+            [[routes.Outs]]
+            type = "shadowsocks"
+            server = "upstream.example.test"
+            port = 10001
+            cipher = "unsupported"
+            password = "credential-placeholder"
+        "#;
+        let error = RoutesConfig::parse_content(routes).unwrap_err().to_string();
+        assert!(error.contains("routes[1].Outs[1]"));
+        assert!(!error.contains("credential-placeholder"));
+        let malformed = routes.replace("port = 10001", "port = '10001'");
+        assert!(RoutesConfig::parse_content(&malformed).is_err());
     }
 }

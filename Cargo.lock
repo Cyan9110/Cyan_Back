@@ -896,6 +896,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
  "x25519-dalek",
  "x509-parser",
 ]

@@ -11,7 +11,8 @@
 `Rust stable` &nbsp;•&nbsp; `PolyForm Noncommercial License`
 
 <p>
-  提供 <b>测试基于Xboard 详细支持请查看 [支持协议测试查看](https://github.com/Grandova/Elise-Backend/blob/main/Support%20protocol.md)</b><br><b><strong>以西面板支持需自行测试 <strong></strong>XiaoV2Board</b>、<b>PPanel</b>、<b>V2Board</b>、<b>SSPanel-UIM</b> 等主流面板<br/>
+  协议互通测试基于 XBoard，详见 <a href="./Support%20protocol.md">协议支持与测试记录</a>。<br/>
+  支持 XiaoV2Board、PPanel、V2Board、SSPanel-UIM 等面板，具体协议组合请以实际联调为准。<br/>
   协议实现涵盖 <b>VLESS、VMess、Trojan、Shadowsocks、Shadowsocks 2022、Hysteria2、AnyTLS、Mieru</b>
 </p>
 
@@ -33,16 +34,16 @@
 
 ```bash
 # 自动安装或更新最新正式版
-bash <(curl -fsSL https://raw.githubusercontent.com/Grandova/Elise-Backend/main/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh)
 
 # 安装指定发布版本
-bash <(curl -fsSL https://raw.githubusercontent.com/Grandova/Elise-Backend/main/scripts/install.sh) v1.0.0
+bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh) v1.0.1
 
 # 安装最新测试版 (Beta)
-bash <(curl -fsSL https://raw.githubusercontent.com/Grandova/Elise-Backend/main/scripts/install.sh) --beta
+bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh) --beta
 ```
 
-脚本下载 GitHub Release 并核对 SHA-256。原生程序安装到 `/usr/local/elise/elise`，配置在 `/etc/elise/elise.conf`。systemd/OpenRC 使用各自服务文件。`/usr/local/bin/elise` 优先安装管理脚本，获取不到时可能链接原生二进制；只有前者提供交互菜单。本地源码与线上 Release 可能不同。
+脚本从 [Cyan9110/Elise-Backend-new Releases](https://github.com/Cyan9110/Elise-Backend-new/releases) 下载对应架构的发布包并核对 SHA-256。原生程序安装到 `/usr/local/elise/elise`，配置在 `/etc/elise/elise.conf`。systemd/OpenRC 使用各自服务文件。`/usr/local/bin/elise` 优先安装管理脚本，获取不到时可能链接原生二进制；只有前者提供交互菜单。本地源码与线上 Release 可能不同。
 
 ---
 
@@ -431,7 +432,7 @@ cert_mode = none
 Elise 提供 `routes.toml` 路由分流与多出口随机选择，用于将入口节点接收到的用户流量，按规则转发到不同的代理出口。
 
 ```
-客户端 -> Elise 入口节点 (配置 routes.toml) -> 代理出口节点 (Direct / Redirect / SOCKS5 / HTTP) -> 目标网络
+客户端 -> Elise 入口节点 (配置 routes.toml) -> 代理出口节点 (Direct / Redirect / SOCKS5 / HTTP / Trojan / Shadowsocks) -> 目标网络
 ```
 
 > [!NOTE]
@@ -471,7 +472,35 @@ Elise 提供 `routes.toml` 路由分流与多出口随机选择，用于将入�
 | `redirect`         | `server="1.2.3.4"`, `port=8080`          | 地址与端口重定向；若 `port=0` 则保持用户原本访问的端口       |
 | `socks` / `socks5` | `server`, `port`, `username`, `password` | 转发至上游 SOCKS5 代理，支持无密或用户密码认证，支持 TCP 与 UDP ASSOCIATE |
 | `http`             | `server`, `port`, `username`, `password` | 转发至上游 HTTP CONNECT 代理，支持 Basic 认证（仅限 TCP）    |
+| `trojan`           | `server`, `port`, `password`, `sni`       | 原生 Trojan over TLS，支持 TCP 和 Trojan UDP 转发。`sni` 省略时使用 `server`，始终校验证书 |
+| `shadowsocks` / `ss` | `server`, `port`, `password`, `cipher` | 原生 Shadowsocks TCP/UDP 出站，当前支持 `aes-128-gcm`，无插件 |
 | `block` / `reject` | 无                                       | 阻断并立即断开连接（如拦截黑名单、BT 下载端口等）            |
+
+Trojan 和 Shadowsocks 出站沿用本机 DNS 和目标审计，再将选中的目标 IP 交给上游。上游失败时，该连接不会回退到直连。无效的 `routes.toml` 会报告错误，热更新失败会保留最近一次有效规则。
+
+当 `type = xiaov2board` 且 `node_id = 101,102` 时，可按实际面板节点 ID 绑定固定出站。示例密码仅为占位值。把这些规则放在本地通配规则之前，并检查面板下发的优先规则是否覆盖它们。
+
+```toml
+[[routes]]
+rules = ["node_id:101"]
+
+[[routes.Outs]]
+type = "trojan"
+server = "trojan-upstream.example.com"
+port = 9443
+sni = "tls.example.com"
+password = "TROJAN_PASSWORD"
+
+[[routes]]
+rules = ["node_id:102"]
+
+[[routes.Outs]]
+type = "shadowsocks"
+server = "ss-upstream.example.com"
+port = 10001
+cipher = "aes-128-gcm"
+password = "SS_PASSWORD"
+```
 
 ##### 4. 多出口随机负载均衡原理
 
@@ -1097,8 +1126,8 @@ lsof -i :443   # 或 netstat -tlpn | grep 443
 使用当前稳定版 Rust 与相应平台 C/C++ 构建工具。最低 Rust 版本尚未建立独立验证；不能继续承诺 Rust 1.80 能编译当前锁文件。
 
 ~~~bash
-git clone https://github.com/Grandova/Elise-Backend.git
-cd Elise-Backend
+git clone https://github.com/Cyan9110/Elise-Backend-new.git
+cd Elise-Backend-new
 cargo build --release --locked
 ~~~
 

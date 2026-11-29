@@ -1,23 +1,45 @@
+use super::{ss, trojan};
 use crate::config::routes::OutboundConfig;
+use crate::conn::BoxedStream;
 use crate::dns::DNSResolver;
 use shadowsocks::relay::socks5::Address;
 use std::io::{self, Cursor};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
+const NATIVE_PROXY_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub struct UdpOutbound {
-    socket: UdpSocket,
-    control: Option<TcpStream>,
+    transport: UdpTransport,
     target: Address,
+}
+
+enum UdpTransport {
+    Socket {
+        socket: UdpSocket,
+        control: Option<TcpStream>,
+    },
+    Trojan(Box<trojan::Udp>),
+    Shadowsocks(Box<ss::Udp>),
 }
 
 impl UdpOutbound {
     pub async fn send(&self, payload: &[u8]) -> io::Result<usize> {
-        if self.control.is_none() {
-            return self.socket.send(payload).await;
-        }
+        let socket = match &self.transport {
+            UdpTransport::Socket {
+                socket,
+                control: None,
+            } => return socket.send(payload).await,
+            UdpTransport::Socket {
+                socket,
+                control: Some(_),
+            } => socket,
+            UdpTransport::Trojan(udp) => return udp.send(&self.target, payload).await,
+            UdpTransport::Shadowsocks(udp) => return udp.send(&self.target, payload).await,
+        };
         let mut packet = vec![0, 0, 0];
         self.target.write_to_buf(&mut packet);
         packet.extend_from_slice(payload);
@@ -27,17 +49,24 @@ impl UdpOutbound {
                 "SOCKS5 UDP packet too large",
             ));
         }
-        self.socket.send(&packet).await?;
+        socket.send(&packet).await?;
         Ok(payload.len())
     }
 
     pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<(usize, Address)> {
-        let Some(control) = &self.control else {
-            return self
-                .socket
-                .recv(buffer)
-                .await
-                .map(|n| (n, self.target.clone()));
+        let (socket, control) = match &self.transport {
+            UdpTransport::Socket {
+                socket,
+                control: None,
+            } => {
+                return socket.recv(buffer).await.map(|n| (n, self.target.clone()));
+            }
+            UdpTransport::Socket {
+                socket,
+                control: Some(control),
+            } => (socket, control),
+            UdpTransport::Trojan(udp) => return udp.recv(buffer).await,
+            UdpTransport::Shadowsocks(udp) => return udp.recv(buffer).await,
         };
         let mut closed = [0];
         let n = tokio::select! {
@@ -45,7 +74,7 @@ impl UdpOutbound {
                 result?;
                 return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "SOCKS5 UDP control connection closed or sent unexpected data"));
             }
-            result = self.socket.recv(buffer) => result?,
+            result = socket.recv(buffer) => result?,
         };
         if n < 4 || buffer[..3] != [0, 0, 0] {
             return Err(io::Error::new(
@@ -59,6 +88,20 @@ impl UdpOutbound {
         buffer.copy_within(offset..n, 0);
         Ok((n - offset, address))
     }
+}
+
+pub(super) fn copy_udp_payload(buffer: &mut [u8], payload: &[u8]) -> io::Result<usize> {
+    let size = payload.len();
+    buffer
+        .get_mut(..size)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "UDP response exceeds receive buffer",
+            )
+        })?
+        .copy_from_slice(payload);
+    Ok(size)
 }
 
 pub struct OutboundDialer {
@@ -124,6 +167,68 @@ impl OutboundDialer {
     }
 
     pub async fn dial(
+        &self,
+        outbound: &OutboundConfig,
+        target_host: &str,
+        target_port: u16,
+        inbound_local_ip: Option<IpAddr>,
+    ) -> io::Result<BoxedStream> {
+        let kind = outbound.normalized_type();
+        if !matches!(kind.as_str(), "trojan" | "ss") {
+            return self
+                .dial_plain(outbound, target_host, target_port, inbound_local_ip)
+                .await
+                .map(|stream| Box::new(stream) as BoxedStream);
+        }
+
+        tokio::time::timeout(NATIVE_PROXY_CONNECT_TIMEOUT, async {
+            let (host, port, password) = outbound.native_endpoint()?;
+            let target = self.native_target(target_host, target_port).await?;
+            let socket = self
+                .connect_tcp(
+                    self.dns_resolver.resolve(host, port).await?,
+                    inbound_local_ip,
+                )
+                .await?;
+            let stream: BoxedStream = if kind == "trojan" {
+                Box::new(
+                    trojan::connect(
+                        socket,
+                        outbound.sni.as_deref().unwrap_or(host),
+                        password,
+                        &target,
+                        false,
+                    )
+                    .await?,
+                )
+            } else {
+                Box::new(ss::connect(socket, password, target).await?)
+            };
+            Ok(stream)
+        })
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Native TCP proxy connection timed out",
+            )
+        })?
+    }
+
+    async fn native_target(&self, host: &str, port: u16) -> io::Result<Address> {
+        if host.is_empty() || port == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Missing proxy destination",
+            ));
+        }
+        // Match the existing SOCKS5 behavior: forward an address already checked by the local DNS/audit path.
+        Ok(Address::SocketAddress(
+            self.resolve_target(host, port).await?[0],
+        ))
+    }
+
+    async fn dial_plain(
         &self,
         outbound: &OutboundConfig,
         target_host: &str,
@@ -196,7 +301,7 @@ impl OutboundDialer {
         proxy_protocol_version: Option<&str>,
     ) -> std::io::Result<TcpStream> {
         let mut stream = self
-            .dial(outbound, target_host, target_port, inbound_local_ip)
+            .dial_plain(outbound, target_host, target_port, inbound_local_ip)
             .await?;
         if let (Some(client), Some(proto_ver)) = (client_addr, proxy_protocol_version) {
             let target_addr = stream
@@ -221,13 +326,20 @@ impl OutboundDialer {
         inbound_local_ip: Option<IpAddr>,
     ) -> std::io::Result<TcpStream> {
         let addrs = self.resolve_target(target_host, target_port).await?;
+        self.connect_tcp(addrs, inbound_local_ip).await
+    }
+
+    async fn connect_tcp(
+        &self,
+        addrs: Vec<SocketAddr>,
+        inbound_local_ip: Option<IpAddr>,
+    ) -> io::Result<TcpStream> {
         if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("Failed to resolve DNS for {}", target_host),
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "No resolved addresses",
             ));
         }
-
         let bind_ip = if self.auto_out_ip {
             inbound_local_ip.or(self.out_ip_v4).or(self.out_ip_v6)
         } else {
@@ -257,10 +369,7 @@ impl OutboundDialer {
 
         Err(std::io::Error::new(
             std::io::ErrorKind::ConnectionRefused,
-            format!(
-                "All resolved addresses failed for {}:{}",
-                target_host, target_port
-            ),
+            "All resolved addresses failed",
         ))
     }
 
@@ -323,7 +432,39 @@ impl OutboundDialer {
         target_port: u16,
         inbound_local_ip: Option<IpAddr>,
     ) -> std::io::Result<UdpOutbound> {
-        match outbound.normalized_type().as_str() {
+        let kind = outbound.normalized_type();
+        match kind.as_str() {
+            "trojan" | "ss" => tokio::time::timeout(NATIVE_PROXY_CONNECT_TIMEOUT, async {
+                let (host, port, password) = outbound.native_endpoint()?;
+                let target = self.native_target(target_host, target_port).await?;
+                let upstream = self.dns_resolver.resolve(host, port).await?;
+                let transport = if kind == "trojan" {
+                    let socket = self.connect_tcp(upstream, inbound_local_ip).await?;
+                    let stream = trojan::connect(
+                        socket,
+                        outbound.sni.as_deref().unwrap_or(host),
+                        password,
+                        &target,
+                        true,
+                    )
+                    .await?;
+                    UdpTransport::Trojan(Box::new(trojan::Udp::new(stream)))
+                } else {
+                    let proxy_addr = upstream.into_iter().next().ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "No Shadowsocks server addresses")
+                    })?;
+                    let (socket, _) = self.bind_udp(proxy_addr, inbound_local_ip).await?;
+                    UdpTransport::Shadowsocks(Box::new(ss::Udp::new(socket, password)?))
+                };
+                Ok(UdpOutbound { transport, target })
+            })
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Native UDP proxy connection timed out",
+                )
+            })?,
             "direct" => {
                 let (socket, _) = self
                     .dial_udp(target_host, target_port, inbound_local_ip)
@@ -337,8 +478,10 @@ impl OutboundDialer {
                     Err(_) => Address::DomainNameAddress(target_host.to_owned(), target_port),
                 };
                 Ok(UdpOutbound {
-                    socket,
-                    control: None,
+                    transport: UdpTransport::Socket {
+                        socket,
+                        control: None,
+                    },
                     target,
                 })
             }
@@ -355,8 +498,10 @@ impl OutboundDialer {
                     Err(_) => Address::DomainNameAddress(target_host.to_owned(), target_port),
                 };
                 Ok(UdpOutbound {
-                    socket,
-                    control: None,
+                    transport: UdpTransport::Socket {
+                        socket,
+                        control: None,
+                    },
                     target,
                 })
             }
@@ -399,8 +544,10 @@ impl OutboundDialer {
                     })?;
                 let (socket, _) = self.bind_udp(relay_addr, inbound_local_ip).await?;
                 Ok(UdpOutbound {
-                    socket,
-                    control: Some(control),
+                    transport: UdpTransport::Socket {
+                        socket,
+                        control: Some(control),
+                    },
                     target,
                 })
             }

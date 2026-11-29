@@ -518,12 +518,12 @@ async fn perform_vmess_handshake(
                 .await?,
         )
     } else {
-        VmessOutbound::Tcp(Box::new(
+        VmessOutbound::Tcp(
             ctx.router
                 .dialer()
                 .dial(&outbound, &target_host, target_port, local_ip)
                 .await?,
-        ))
+        )
     };
 
     let decrypter = match VmessChunkDecrypter::new(
