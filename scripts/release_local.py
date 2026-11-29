@@ -16,7 +16,7 @@ import urllib.request
 from pathlib import Path
 
 REPO_OWNER = "Cyan9110"
-REPO_NAME = "Elise-Backend-new"
+REPO_NAME = "Cyan_Back"
 TARGET_AMD64 = "x86_64-unknown-linux-musl"
 TARGET_ARM64 = "aarch64-unknown-linux-musl"
 

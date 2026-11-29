@@ -17,7 +17,7 @@ fi
 CONF_DIR="/etc/elise"
 MAIN_CONF="$CONF_DIR/elise.conf"
 SYSTEMD_SERVICE="elise.service"
-GITHUB_REPO="Cyan9110/Elise-Backend-new"
+GITHUB_REPO="Cyan9110/Cyan_Back"
 
 RED="\033[31m"
 GREEN="\033[32m"

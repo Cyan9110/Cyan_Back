@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="Cyan9110/Elise-Backend-new"
+REPO="Cyan9110/Cyan_Back"
 CONF_DIR="/etc/elise"
 ELISE_DIR="/usr/local/elise"
 BIN_DIR="/usr/local/bin"
