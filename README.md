@@ -34,16 +34,15 @@
 
 ```bash
 # 自动安装或更新最新正式版
-bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Cyan_Back/main/scripts/install.sh)
 
-# 安装指定发布版本
-bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh) v1.0.1
-
-# 安装最新测试版 (Beta)
-bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Elise-Backend-new/main/scripts/install.sh) --beta
+# 安装 v1.0.3
+bash <(curl -fsSL https://raw.githubusercontent.com/Cyan9110/Cyan_Back/main/scripts/install.sh) v1.0.3
 ```
 
-脚本从 [Cyan9110/Elise-Backend-new Releases](https://github.com/Cyan9110/Elise-Backend-new/releases) 下载对应架构的发布包并核对 SHA-256。原生程序安装到 `/usr/local/elise/elise`，配置在 `/etc/elise/elise.conf`。systemd/OpenRC 使用各自服务文件。`/usr/local/bin/elise` 优先安装管理脚本，获取不到时可能链接原生二进制；只有前者提供交互菜单。本地源码与线上 Release 可能不同。
+脚本从 [Cyan9110/Cyan_Back Releases](https://github.com/Cyan9110/Cyan_Back/releases) 下载对应架构的发布包并核对 SHA-256。也可从 [v1.0.3 发布页](https://github.com/Cyan9110/Cyan_Back/releases/tag/v1.0.3) 手动下载 Linux amd64 或 arm64 安装包及校验文件。
+
+原生程序安装到 `/usr/local/elise/elise`，配置在 `/etc/elise/elise.conf`。systemd 和 OpenRC 使用各自的服务文件。`/usr/local/bin/elise` 优先安装带交互菜单的管理脚本，获取不到时可能链接原生二进制。
 
 ---
 
@@ -1126,8 +1125,8 @@ lsof -i :443   # 或 netstat -tlpn | grep 443
 使用当前稳定版 Rust 与相应平台 C/C++ 构建工具。最低 Rust 版本尚未建立独立验证；不能继续承诺 Rust 1.80 能编译当前锁文件。
 
 ~~~bash
-git clone https://github.com/Cyan9110/Elise-Backend-new.git
-cd Elise-Backend-new
+git clone https://github.com/Cyan9110/Cyan_Back.git
+cd Cyan_Back
 cargo build --release --locked
 ~~~
 
